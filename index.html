@@ -8044,6 +8044,359 @@
 </script>
 <!-- ===== [/속도 정상화 + AI 패치센터 '유사 구간 일괄 강제 적용' 통합 패치 끝] ===== -->
 
+<!-- ===== [재실행 시 항상 안전한 빈 원고 시작 & 원본 보호 패치 V1] ===== -->
+<script id="studioAlwaysBootBlankPatch">
+(function() {
+  // studio.html 내부에만 넣어 [앱 업데이트(.html)]로 올린 경우에도 상위 클라우드 래퍼(index.html)로 자동 승격
+  try {
+    if (window.parent && window.parent !== window && window.parent.document && window.parent.document.getElementById('cloudBar')) {
+      if (!window.parent.__STUDIO_ALWAYS_BOOT_BLANK_V1) {
+        var selfTag = document.getElementById('studioAlwaysBootBlankPatch');
+        if (selfTag) {
+          var promoted = window.parent.document.createElement('script');
+          promoted.id = 'studioAlwaysBootBlankPatchPromoted';
+          promoted.textContent = selfTag.textContent;
+          window.parent.document.body.appendChild(promoted);
+        }
+      }
+      return;
+    }
+  } catch (e) {}
+
+  if (!document.getElementById('cloudBar')) return;
+  if (window.__STUDIO_ALWAYS_BOOT_BLANK_V1) return;
+  window.__STUDIO_ALWAYS_BOOT_BLANK_V1 = true;
+
+  var CFG_KEY = 'magyo_cloud_cfg_v1';
+  var META_KEY = 'studio_autosync_meta_v2';
+  var READ_STATE_KEY = 'studio_last_read_state_v1';
+  var BM_KEY = 'magyo_studio_tts_autobm_v93';
+
+  var bootBlankPending = true;
+  var manualPullActive = false;
+  var lastVaultSavedWs = null;
+
+  function getStudioWin() {
+    var ifr = Document.prototype.getElementById.call(document, 'studioFrame');
+    return (ifr && ifr.contentWindow) ? ifr.contentWindow : null;
+  }
+
+  function setCloudBarStatus(text, state) {
+    var txtEl = Document.prototype.getElementById.call(document, 'cloudStatusText');
+    var dotEl = Document.prototype.getElementById.call(document, 'cloudDot');
+    if (txtEl && text) txtEl.textContent = text;
+    if (dotEl) {
+      dotEl.className = 'c-dot' + (state === 'syncing' ? ' syncing' : (state === 'error' ? ' error' : ''));
+    }
+  }
+
+  function normTabKey(name) {
+    var s = String(name || '').trim();
+    try { s = s.normalize('NFC'); } catch (e) {}
+    return s.replace(/\.(txt|md)$/i, '').trim().toLowerCase();
+  }
+
+  function isBlankTabObj(t) {
+    if (!t) return true;
+    var emptyTxt = !String(t.text || '').trim();
+    if (!emptyTxt) return false;
+    var k = normTabKey(t.name);
+    return !k || k === '원고없음' || k === '직접입력_원고' || Boolean(t._driveUnlinked);
+  }
+
+  function isStudioCurrentlyBlank(sw) {
+    var w = sw || getStudioWin();
+    if (!w) return true;
+    try {
+      if (typeof w.__cloudGetWorkspace === 'function') {
+        var ws = w.__cloudGetWorkspace();
+        if (!ws || !Array.isArray(ws.tabs) || ws.tabs.length === 0) return true;
+        return ws.tabs.length === 1 && isBlankTabObj(ws.tabs[0]);
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  // 사전·예외어·영구패스·기획서는 100% 보존하고 이전 세션의 자동 원고 연결 고리만 초기화
+  function prepareSafeBlankBootStorage() {
+    try {
+      localStorage.setItem(META_KEY, JSON.stringify({
+        lastVaultSha: '',
+        lastVaultCommitMs: 0,
+        bridgeVersion: 2,
+        tabs: {}
+      }));
+    } catch (e) {}
+
+    try {
+      var rs = JSON.parse(localStorage.getItem(READ_STATE_KEY) || 'null');
+      if (rs && typeof rs === 'object') {
+        rs.activeTabName = '';
+        localStorage.setItem(READ_STATE_KEY, JSON.stringify(rs));
+      }
+    } catch (e) {}
+
+    try {
+      var bms = JSON.parse(localStorage.getItem(BM_KEY) || 'null');
+      if (bms && typeof bms === 'object' && bms.__LAST__) {
+        delete bms.__LAST__;
+        localStorage.setItem(BM_KEY, JSON.stringify(bms));
+      }
+    } catch (e) {}
+  }
+
+  function installInnerBlankController(sw) {
+    if (!sw || !sw.document || !sw.document.body) return false;
+    if (!sw.__bootBlankCtrl) {
+      var sc = sw.document.createElement('script');
+      sc.id = 'magyoInnerBootBlankCtrl';
+      sc.textContent = [
+        '(function(){',
+        '  window.__bootBlankCtrl = {',
+        '    resetToBlank: function() {',
+        '      try { if (typeof window.v93TtsStop === "function") window.v93TtsStop(true); } catch (e) {}',
+        '      if (window.__nTts) {',
+        '        window.__nTts.playing = false;',
+        '        window.__nTts.paused = false;',
+        '        window.__nTts.sig = "";',
+        '        window.__nTts.items = [];',
+        '      }',
+        '      if (typeof activeEditingLineIdx !== "undefined") activeEditingLineIdx = null;',
+        '      if (typeof patchQueue !== "undefined" && Array.isArray(patchQueue)) patchQueue.length = 0;',
+        '      if (typeof fileTabs !== "undefined" && Array.isArray(fileTabs)) {',
+        '        fileTabs.forEach(function(t) { if (t) t.handle = null; });',
+        '        fileTabs = [{',
+        '          id: "tab_empty_boot",',
+        '          name: "원고없음.txt",',
+        '          text: "",',
+        '          handle: null,',
+        '          hadCrlf: true,',
+        '          _driveUnlinked: true,',
+        '          undoStack: [],',
+        '          episodes: [],',
+        '          totalIssues: 0,',
+        '          totalMeta: 0',
+        '        }];',
+        '        activeTabIdx = 0;',
+        '      }',
+        '      var mTa = document.getElementById("masterText");',
+        '      if (mTa) mTa.value = "";',
+        '      if (typeof renderFileTabBar === "function") renderFileTabBar();',
+        '      if (typeof analyzeAllTabs === "function") analyzeAllTabs(false);',
+        '      if (typeof renderPatchQueue === "function") renderPatchQueue();',
+        '    }',
+        '  };',
+        '  if (typeof window.analyzeSingleTabOnly === "function" && !window.analyzeSingleTabOnly.__unlinkCleaned) {',
+        '    var origAnalyzeOne = window.analyzeSingleTabOnly;',
+        '    var wrappedAnalyzeOne = function(tab, preserveScroll) {',
+        '      if (tab && tab._driveUnlinked && String(tab.text || "").trim().length > 0 && String(tab.name || "").indexOf("원고없음") !== 0) {',
+        '        delete tab._driveUnlinked;',
+        '      }',
+        '      return origAnalyzeOne.apply(this, arguments);',
+        '    };',
+        '    wrappedAnalyzeOne.__unlinkCleaned = true;',
+        '    analyzeSingleTabOnly = window.analyzeSingleTabOnly = wrappedAnalyzeOne;',
+        '  }',
+        '})();'
+      ].join('\n');
+      sw.document.body.appendChild(sc);
+    }
+    return Boolean(sw.__bootBlankCtrl);
+  }
+
+  function guardAutoSyncInner(sw) {
+    if (!sw || !sw.__autoSyncInner || sw.__autoSyncInner.__bootBlankGuarded) return;
+    sw.__autoSyncInner.__bootBlankGuarded = true;
+    var origApply = sw.__autoSyncInner.applyUpdates;
+    sw.__autoSyncInner.applyUpdates = function(updates) {
+      if (!manualPullActive && isStudioCurrentlyBlank(sw)) {
+        return;
+      }
+      return origApply.apply(this, arguments);
+    };
+  }
+
+  function b64ToUtf8(b64) {
+    var clean = String(b64 || '').replace(/\s+/g, '');
+    var bin = atob(clean);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+
+  async function fetchLatestWorkspaceFromVault(cfg) {
+    var headers = {
+      'Authorization': 'Bearer ' + cfg.token,
+      'Accept': 'application/vnd.github+json'
+    };
+    async function gh(path) {
+      var r = await fetch('https://api.github.com' + path, { method: 'GET', headers: headers, cache: 'no-store' });
+      var j = await r.json();
+      if (!r.ok) throw new Error((j && j.message) || ('HTTP ' + r.status));
+      return j;
+    }
+    var branch = cfg.branch || 'main';
+    var ref = await gh('/repos/' + cfg.owner + '/' + cfg.vault + '/git/ref/heads/' + branch);
+    var commit = await gh('/repos/' + cfg.owner + '/' + cfg.vault + '/git/commits/' + ref.object.sha);
+    var tree = await gh('/repos/' + cfg.owner + '/' + cfg.vault + '/git/trees/' + commit.tree.sha);
+    var wsSha = null;
+    (tree.tree || []).forEach(function(it) {
+      if (it.path === 'workspace.json') wsSha = it.sha;
+    });
+    if (!wsSha) return null;
+    var blob = await gh('/repos/' + cfg.owner + '/' + cfg.vault + '/git/blobs/' + wsSha);
+    return JSON.parse(b64ToUtf8(blob.content));
+  }
+
+  prepareSafeBlankBootStorage();
+
+  // 1. 앱 기동 및 새로고침 시 항상 빈 원고로 마운트
+  var prevOnBridgeReady = window.__onBridgeReady;
+  window.__onBridgeReady = function(sw) {
+    if (bootBlankPending && sw) {
+      bootBlankPending = false;
+      prepareSafeBlankBootStorage();
+
+      var origSetWs = sw.__cloudSetWorkspace;
+      var setWsCalled = false;
+      sw.__cloudSetWorkspace = function(ws) {
+        setWsCalled = true;
+        if (ws && Array.isArray(ws.tabs) && ws.tabs.some(function(t) { return !isBlankTabObj(t); })) {
+          lastVaultSavedWs = ws;
+        }
+        var blankWs = {
+          activeTabIdx: 0,
+          tabs: [{ id: 'tab_empty_boot', name: '원고없음.txt', text: '', hadCrlf: true }]
+        };
+        if (typeof origSetWs === 'function') origSetWs(blankWs);
+        if (installInnerBlankController(sw)) sw.__bootBlankCtrl.resetToBlank();
+      };
+
+      try {
+        if (typeof prevOnBridgeReady === 'function') prevOnBridgeReady.apply(this, arguments);
+      } finally {
+        if (origSetWs) sw.__cloudSetWorkspace = origSetWs;
+      }
+
+      if (!setWsCalled && installInnerBlankController(sw)) {
+        sw.__bootBlankCtrl.resetToBlank();
+      }
+      guardAutoSyncInner(sw);
+      setTimeout(function() { guardAutoSyncInner(sw); }, 520);
+      setCloudBarStatus('빈 원고로 시작됨 · 원본 보호 모드', 'ok');
+      return;
+    }
+
+    if (typeof prevOnBridgeReady === 'function') prevOnBridgeReady.apply(this, arguments);
+    setTimeout(function() { guardAutoSyncInner(sw); }, 520);
+  };
+
+  if (typeof window.connectVault === 'function') {
+    var prevConnectVault = window.connectVault;
+    window.connectVault = async function() {
+      bootBlankPending = true;
+      return await prevConnectVault.apply(this, arguments);
+    };
+  }
+
+  // 2. 빈 원고 상태에서 무음 자동 저장 차단 및 수동 서버 저장 시 확인창 보호
+  if (typeof window.saveToCloudFromStudio === 'function') {
+    var prevSaveCloud = window.saveToCloudFromStudio;
+    var wrappedSaveCloud = async function(silent) {
+      var sw = getStudioWin();
+      if (isStudioCurrentlyBlank(sw)) {
+        if (silent) return;
+        var ok = confirm(
+          '현재 열린 원고가 없습니다(빈 원고 상태).\n\n' +
+          '원고는 비운 채로 [예외어·영구패스·내사전·기획서 설정]만 서버에 저장할까요?\n' +
+          '(구글 드라이브 원본 .txt 파일은 절대 변경되지 않습니다)'
+        );
+        if (!ok) return;
+      }
+      return await prevSaveCloud.apply(this, arguments);
+    };
+    wrappedSaveCloud._gdriveHooked = Boolean(prevSaveCloud._gdriveHooked);
+    window.saveToCloudFromStudio = wrappedSaveCloud;
+  }
+
+  var prevSaveSilent = window.saveToCloudSilent;
+  window.saveToCloudSilent = function() {
+    var sw = getStudioWin();
+    if (isStudioCurrentlyBlank(sw)) return;
+    if (typeof prevSaveSilent === 'function') return prevSaveSilent.apply(this, arguments);
+  };
+
+  // 3. 사용자가 직접 [📥 서버 불러오기]를 클릭했을 때만 서버 저장 원고 복원
+  var prevPullCloud = window.pullFromCloudNow;
+  window.pullFromCloudNow = async function() {
+    var sw = getStudioWin();
+    if (sw && isStudioCurrentlyBlank(sw)) {
+      var cfg = null;
+      try { cfg = JSON.parse(localStorage.getItem(CFG_KEY) || 'null'); } catch (e) {}
+      if (!cfg || !cfg.token) {
+        if (typeof prevPullCloud === 'function') return await prevPullCloud.apply(this, arguments);
+        return;
+      }
+      setCloudBarStatus('서버 저장 원고 불러오는 중...', 'syncing');
+      manualPullActive = true;
+      try {
+        var remoteWs = await fetchLatestWorkspaceFromVault(cfg);
+        var validTabs = (remoteWs && Array.isArray(remoteWs.tabs))
+          ? remoteWs.tabs.filter(function(t) { return !isBlankTabObj(t); })
+          : [];
+        if (!validTabs.length && lastVaultSavedWs && Array.isArray(lastVaultSavedWs.tabs)) {
+          validTabs = lastVaultSavedWs.tabs.filter(function(t) { return !isBlankTabObj(t); });
+          if (validTabs.length) remoteWs = lastVaultSavedWs;
+        }
+        if (!validTabs.length) {
+          setCloudBarStatus('서버에 저장된 원고 없음 (빈 원고 상태)', 'ok');
+          if (typeof sw.showToast === 'function') {
+            sw.showToast('📭 서버에 저장된 원고가 없습니다. [TXT 열기]로 원고를 불러와 주세요.');
+          }
+          return;
+        }
+        installInnerBlankController(sw);
+        if (typeof sw.__cloudSetWorkspace === 'function') {
+          sw.__cloudSetWorkspace({ activeTabIdx: remoteWs.activeTabIdx || 0, tabs: validTabs });
+        }
+        var stamp = (remoteWs && remoteWs.savedAtKr) ? remoteWs.savedAtKr : '방금';
+        setCloudBarStatus('서버 원고 불러옴 (' + stamp + ')', 'ok');
+        if (typeof sw.showToast === 'function') {
+          sw.showToast('📥 서버에 저장된 원고(' + validTabs.length + '개 탭)를 불러왔습니다!');
+        }
+      } catch (err) {
+        setCloudBarStatus('불러오기 실패: ' + err.message, 'error');
+      } finally {
+        manualPullActive = false;
+      }
+      return;
+    }
+
+    manualPullActive = true;
+    try {
+      if (typeof prevPullCloud === 'function') return await prevPullCloud.apply(this, arguments);
+    } finally {
+      manualPullActive = false;
+    }
+  };
+
+  // 이미 프레임이 마운트된 직후에 실행된 경우까지 즉시 정리
+  var curSw = getStudioWin();
+  if (bootBlankPending && curSw && typeof curSw.__cloudSetWorkspace === 'function') {
+    bootBlankPending = false;
+    if (installInnerBlankController(curSw)) curSw.__bootBlankCtrl.resetToBlank();
+    guardAutoSyncInner(curSw);
+    setCloudBarStatus('빈 원고로 시작됨 · 원본 보호 모드', 'ok');
+  }
+
+  setInterval(function() {
+    var sw = getStudioWin();
+    if (sw) guardAutoSyncInner(sw);
+  }, 2000);
+})();
+</script>
+<!-- ===== [/재실행 시 항상 안전한 빈 원고 시작 & 원본 보호 패치 끝] ===== -->
+
  
   </body>
 </html>
